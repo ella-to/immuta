@@ -38,7 +38,7 @@
 ## Installation
 
 ```bash
-go get ella.to/immuta@v0.2.4
+go get ella.to/immuta@v0.2.6
 ```
 
 ## Quick Start
