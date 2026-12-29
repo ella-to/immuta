@@ -319,7 +319,6 @@ import (
 func main() {
 	log, err := immuta.New(
 		immuta.WithLogsDirPath("./log-data"),
-		immuta.WithReaderCount(10),
 		immuta.WithFastWrite(true),
 		immuta.WithNamespaces("events"),
 	)
@@ -337,6 +336,7 @@ func main() {
 		for i := 0; i < 100; i++ {
 			msg := fmt.Sprintf("message %d", i)
 			_, _, err := log.Append(context.Background(), "events", bytes.NewReader([]byte(msg)))
+			log.Save("events", &err) // commit, so readers can see the message
 			if err != nil {
 				fmt.Printf("Write error: %v\n", err)
 				return
@@ -380,31 +380,39 @@ func main() {
 
 ## Performance
 
-Benchmarks on Apple M2 Pro:
-
-```bash
-go test -bench=. -benchmem
-```
+Measured with v0.2.6 on an Apple M2 Pro (macOS, Go 1.27), median of 10 runs. The figures use the default buffered writes and data already in the page cache, so they show the overhead of the library and the OS rather than disk speed.
 
 ### Write Performance
 
-| Message Size | Throughput | Allocations |
-|--------------|------------|-------------|
-| 100 bytes | 18.30 MB/s | 2 allocs/op |
-| 1 KB | 162.09 MB/s | 2 allocs/op |
-| 4 KB | 421.89 MB/s | 2 allocs/op |
-| 64 KB | 922.17 MB/s | 2 allocs/op |
+One `Save` per message, unless noted:
+
+| Message Size | Time | Throughput | Allocations |
+|--------------|------|------------|-------------|
+| 100 bytes | 3.1 µs | 32 MB/s | 1 allocs/op |
+| 1 KB | 3.9 µs | 263 MB/s | 1 allocs/op |
+| 4 KB | 6.3 µs | 649 MB/s | 1 allocs/op |
+| 64 KB | ~37 µs | ~1.8 GB/s | 1 allocs/op |
+| 1 KB, 100 messages per `Save` | 0.34 µs | 3.0 GB/s | 1 allocs/op |
+
+The single allocation is the `bytes.Reader` the benchmark creates for each message.
 
 ### Read Performance
 
-| Message Size | Throughput | Allocations |
-|--------------|------------|-------------|
-| 1 KB | 800.07 MB/s | 5 allocs/op |
+| Method | Message Size | Time | Throughput | Allocations |
+|--------|--------------|------|------------|-------------|
+| `Next` + `Read` | 1 KB | 0.26 µs | 4.0 GB/s | 0 allocs/op |
+| `Next` + `io.Copy` | 1 KB | ~0.12 µs | ~8.8 GB/s | 0 allocs/op |
+| `Next` + `io.Copy` | 256 KB | 21 µs | 12.6 GB/s | 0 allocs/op |
+| `NextBytes` | 1 KB | ~0.12 µs | ~8.7 GB/s | 0 allocs/op |
+| `NextBytes` | 256 KB | 19 µs | 14.0 GB/s | 0 allocs/op |
+
+The `Next` + `Read` row reads a freshly written log once; the others read the same log repeatedly.
 
 ### Bulk Operations
 
-- Writing 100k records of 1KB: ~1.2 seconds
-- Reading 100k records of 1KB: ~335ms
+- Writing 100k records of 1KB, one `Save` each: ~390 ms
+- Writing 100k records of 1KB, 100 per `Save`: ~34 ms
+- Reading 100k records of 1KB: ~26 ms
 
 ```bash
 # Run benchmarks
