@@ -44,6 +44,18 @@ const (
 	// scanChunkSize is the read-ahead window used when walking record headers
 	// (findIndex, Verify). One pread covers many small records.
 	scanChunkSize = 512 * 1024
+
+	// scanFirstRead is the size of the first read of a header scan. Later
+	// reads grow up to scanChunkSize, so short scans stay cheap.
+	scanFirstRead = 4 * 1024
+
+	// scanSparseSize is the record size from which a header scan reads single
+	// headers: a full window would mostly fetch payload that is skipped.
+	scanSparseSize = scanChunkSize / 4
+
+	// markEvery is the number of records between two remembered offsets
+	// (see storage.marks).
+	markEvery = 1024
 )
 
 var (
@@ -51,8 +63,8 @@ var (
 	emptyRecordHeader = make([]byte, RecordHeaderSize)
 )
 
-// scanBufPool recycles the read-ahead windows used by skipRecords, so
-// creating a stream at a deep start position does not allocate every time.
+// readAheadPool recycles the read-ahead windows of streams and the copy
+// buffers of Reader.WriteTo.
 var readAheadPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, readAheadSize)
@@ -60,6 +72,8 @@ var readAheadPool = sync.Pool{
 	},
 }
 
+// scanBufPool recycles the read-ahead windows used by skipRecords, so
+// creating a stream at a deep start position does not allocate every time.
 var scanBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, scanChunkSize)
@@ -138,19 +152,24 @@ type storage struct {
 	committedEnd atomic.Int64
 	committedCnt atomic.Int64
 	waitMu       sync.Mutex
-	waitCh       chan struct{} // closed on the next commit; nil while no one waits
+	waiters      []*stream // streams to wake on the next commit
 	closedCh     chan struct{}
+
+	// marks[i] is the offset of record (i+1)*markEvery. It is extended by the
+	// streams that scan past its end, so later streams do not walk the log
+	// from the beginning again. Committed records never move, so entries stay
+	// valid forever.
+	marksMu sync.Mutex
+	marks   []int64
 
 	// pend holds small records (header + payload) appended since the last
 	// flush. They are written with one syscall at Save, or once pend reaches
 	// pendingFlushSize. Readers never look past committedEnd, so unflushed
 	// records are invisible to them. Append is single-writer, so no locking
 	// is needed.
-	pend     []byte
-	diskSize int64   // bytes actually written to the file (currSize - len(pend))
-	probe    [1]byte // checks that a reader holds no more than its Len()
-	// wbuf is the copy buffer for streamed (large or unknown-size) payloads
-	wbuf      []byte
+	pend      []byte
+	diskSize  int64   // bytes actually written to the file (currSize - len(pend))
+	probe     [1]byte // checks that a reader holds no more than its Len()
 	currSize  int64
 	currCount int64
 	lastIndex int64
@@ -181,40 +200,77 @@ func loadFileHeader(fd *os.File) (total int64, index int64, err error) {
 	return total, index, nil
 }
 
-// skipRecords walks n record headers starting at FileHeaderSize and returns
-// the offset just past the n-th record along with the offset of the n-th
-// record itself. Every record must end at or before limit. Headers are read
-// through a chunked pread cache so skipping many small records costs one
-// syscall per scanChunkSize window instead of two syscalls per record.
-func skipRecords(fd *os.File, n int64, limit int64) (end int64, last int64, err error) {
+// skipRecords walks n record headers starting at offset off and returns the
+// offset just past the n-th record along with the offset of the n-th record
+// itself. Every record must end at or before limit. Headers are read through
+// a chunked pread cache so skipping many small records costs one syscall per
+// scanChunkSize window instead of two syscalls per record. If mark is not nil,
+// it is called after every markEvery records with the offset reached.
+func skipRecords(fd *os.File, off, n, limit int64, mark func(skipped, off int64)) (end int64, last int64, err error) {
 	bufp := scanBufPool.Get().(*[]byte)
 	defer scanBufPool.Put(bufp)
-	buf := *bufp
 	var (
-		off        int64 = FileHeaderSize
-		chunkStart int64 = -1
-		chunkLen   int64
+		chunk      []byte
+		chunkStart int64
+		size       int64
+		fill       int64 = scanFirstRead
 	)
 	last = -1
-	for range n {
-		if chunkStart < 0 || off < chunkStart || off+RecordHeaderSize > chunkStart+chunkLen {
-			m, rerr := fd.ReadAt(buf, off)
+	for i := range n {
+		if off+RecordHeaderSize > chunkStart+int64(len(chunk)) {
+			want := fill
+			if size >= scanSparseSize {
+				want = RecordHeaderSize
+			} else {
+				fill = min(fill*4, scanChunkSize)
+			}
+			want = max(min(want, limit-off), RecordHeaderSize)
+			m, rerr := fd.ReadAt((*bufp)[:want], off)
 			if m < RecordHeaderSize {
 				if rerr == nil || errors.Is(rerr, io.EOF) {
 					rerr = io.ErrUnexpectedEOF
 				}
 				return -1, -1, rerr
 			}
-			chunkStart, chunkLen = off, int64(m)
+			chunk, chunkStart = (*bufp)[:m], off
 		}
-		size := int64(binary.LittleEndian.Uint64(buf[off-chunkStart:]))
+		size = int64(binary.LittleEndian.Uint64(chunk[off-chunkStart:]))
 		if size < 0 || size > limit-off-RecordHeaderSize {
 			return -1, -1, fmt.Errorf("%w: record of %d bytes at offset %d exceeds %d", ErrCorrupted, size, off, limit)
 		}
 		last = off
 		off += RecordHeaderSize + size
+		if mark != nil && (i+1)%markEvery == 0 {
+			mark(i+1, off)
+		}
 	}
 	return off, last, nil
+}
+
+// seekRecord returns the offset just past the first n committed records,
+// scanning from the closest remembered offset.
+func (s *storage) seekRecord(n int64) (int64, error) {
+	off := int64(FileHeaderSize)
+	s.marksMu.Lock()
+	base := min(n/markEvery, int64(len(s.marks)))
+	if base > 0 {
+		off = s.marks[base-1]
+	}
+	s.marksMu.Unlock()
+
+	skip := n - base*markEvery
+	if skip == 0 {
+		return off, nil
+	}
+	end, _, err := skipRecords(s.r, off, skip, s.committedEnd.Load(), func(skipped, off int64) {
+		s.marksMu.Lock()
+		// another stream may have remembered this offset already
+		if base+skipped/markEvery == int64(len(s.marks))+1 {
+			s.marks = append(s.marks, off)
+		}
+		s.marksMu.Unlock()
+	})
+	return end, err
 }
 
 func (s *storage) Details(ctx context.Context) (string, error) {
@@ -248,7 +304,7 @@ func (s *storage) Verify(ctx context.Context) error {
 		return err
 	}
 
-	calculateSize, currIndex, err := skipRecords(fd, total, size)
+	calculateSize, currIndex, err := skipRecords(fd, FileHeaderSize, total, size, nil)
 	if err != nil {
 		return err
 	}
@@ -271,10 +327,11 @@ func (s *storage) Verify(ctx context.Context) error {
 //
 // The writer fd offset is kept at the end of the file at all times (Save
 // patches the file header with pwrite), so appends are purely sequential
-// writes with no seeks. If the source reader exposes its length via
-// Len() int (bytes.Reader, bytes.Buffer, strings.Reader, ...) and the
-// payload is small, the record is buffered in memory and every record of the
-// transaction is written with a single syscall when Save runs.
+// writes with no seeks. Small payloads are buffered in memory and every
+// record of the transaction is written with a single syscall when Save runs.
+// Larger ones are streamed to the file; if the source reader exposes its
+// length via Len() int (bytes.Reader, bytes.Buffer, strings.Reader, ...) the
+// record header does not have to be patched afterwards.
 //
 // If writing buffered records fails, every append of the pending
 // transaction is discarded and the error is returned.
@@ -331,17 +388,11 @@ func (s *storage) Append(ctx context.Context, r io.Reader) (index int64, size in
 		}
 
 	case knownLen > smallRecordThreshold:
-		// streamed payloads go straight to the file, after anything buffered
-		if err = s.flush(); err != nil {
-			s.abandonTx()
-			return -1, -1, err
-		}
-		// the size is known up front, so the real header can be written
-		// first and the payload streamed after it; no patching needed
-		var hdr [RecordHeaderSize]byte
-		binary.LittleEndian.PutUint64(hdr[:], uint64(knownLen))
-		if _, err = s.w.Write(hdr[:]); err != nil {
-			s.discardPartialWrite(index)
+		// The size is known up front, so the real header is written together
+		// with anything buffered and the payload streamed after it.
+		start := len(s.pend)
+		s.pend = binary.LittleEndian.AppendUint64(s.pend, uint64(knownLen))
+		if err = s.flushStaged(start); err != nil {
 			return -1, -1, err
 		}
 		size, err = s.copyContent(contentReader)
@@ -355,21 +406,39 @@ func (s *storage) Append(ctx context.Context, r io.Reader) (index int64, size in
 		s.diskSize = index + size + RecordHeaderSize
 
 	default:
-		if err = s.flush(); err != nil {
-			s.abandonTx()
+		// Unknown size: buffer the content like a small record. If it ends
+		// within the threshold its size is known before anything is written.
+		start := len(s.pend)
+		s.pend = append(s.pend, emptyRecordHeader...)
+		var done bool
+		size, done, err = s.bufferContent(contentReader)
+		if err != nil {
+			s.pend = s.pend[:start]
 			return -1, -1, err
 		}
-		// unknown size: write a placeholder header, stream the content, then
-		// patch the header in place with pwrite (does not move the fd offset)
-		if _, err = s.w.Write(emptyRecordHeader); err != nil {
-			s.discardPartialWrite(index)
+		if done {
+			binary.LittleEndian.PutUint64(s.pend[start:], uint64(size))
+			if len(s.pend) >= pendingFlushSize {
+				if err = s.flush(); err != nil {
+					s.abandonTx()
+					return -1, -1, err
+				}
+			}
+			break
+		}
+
+		// Too large: write what is buffered under a placeholder header, stream
+		// the rest, then patch the header in place with pwrite (does not move
+		// the fd offset)
+		if err = s.flushStaged(start); err != nil {
 			return -1, -1, err
 		}
-		size, err = s.copyContent(contentReader)
+		rest, err := s.copyContent(contentReader)
 		if err != nil {
 			s.discardPartialWrite(index)
 			return -1, -1, err
 		}
+		size += rest
 		var hdr [RecordHeaderSize]byte
 		binary.LittleEndian.PutUint64(hdr[:], uint64(size))
 		if _, err = s.w.WriteAt(hdr[:], index); err != nil {
@@ -448,9 +517,31 @@ func (s *storage) readInput(r io.Reader) ([]byte, error) {
 	}
 }
 
-// copyContent streams r to the log file. Sources that implement io.WriterTo
+// bufferContent appends the content of r to pend until r ends or
+// smallRecordThreshold bytes are read; done reports whether r ended.
+func (s *storage) bufferContent(r io.Reader) (size int64, done bool, err error) {
+	start := len(s.pend)
+	limit := start + smallRecordThreshold
+	for len(s.pend) < limit {
+		if len(s.pend) == cap(s.pend) {
+			s.pend = slices.Grow(s.pend, 512)
+		}
+		n, rerr := r.Read(s.pend[len(s.pend):min(cap(s.pend), limit)])
+		s.pend = s.pend[:len(s.pend)+n]
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return int64(len(s.pend) - start), true, nil
+			}
+			return -1, false, rerr
+		}
+	}
+	return smallRecordThreshold, false, nil
+}
+
+// copyContent streams r to the log file. pend must be empty: its memory is
+// the staging buffer. Sources that implement io.WriterTo
 // (bytes.Reader, bytes.Buffer, strings.Reader, ...) write themselves out
-// directly; everything else is copied through the reused staging buffer so no
+// directly; everything else is copied through the staging buffer so no
 // transient copy buffer is allocated per append (io.Copy would allocate 32KB
 // for every call).
 func (s *storage) copyContent(r io.Reader) (written int64, err error) {
@@ -458,10 +549,8 @@ func (s *storage) copyContent(r io.Reader) (written int64, err error) {
 		return io.Copy(s.w, r)
 	}
 
-	if cap(s.wbuf) == 0 {
-		s.wbuf = make([]byte, smallRecordThreshold+RecordHeaderSize)
-	}
-	buf := s.wbuf[:cap(s.wbuf)]
+	s.pend = slices.Grow(s.pend[:0], smallRecordThreshold)
+	buf := s.pend[:smallRecordThreshold]
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
@@ -504,6 +593,21 @@ func (s *storage) flush() error {
 	s.diskSize += int64(len(s.pend))
 	s.resetPending()
 	return nil
+}
+
+// flushStaged writes pend when its tail, from start on, is the beginning of a
+// record that is about to be streamed. On failure that record is discarded,
+// and with it the pending transaction if any of its records were buffered.
+func (s *storage) flushStaged(start int) error {
+	err := s.flush()
+	if err != nil {
+		if start > 0 {
+			s.abandonTx()
+		} else {
+			s.pend = s.pend[:0]
+		}
+	}
+	return err
 }
 
 func (s *storage) resetPending() {
@@ -624,12 +728,16 @@ func (s *storage) publish(end, count int64) {
 	s.waitMu.Lock()
 	s.committedCnt.Store(count)
 	s.committedEnd.Store(end)
-	ch := s.waitCh
-	s.waitCh = nil
-	s.waitMu.Unlock()
-	if ch != nil {
-		close(ch)
+	for i, w := range s.waiters {
+		w.waitPos = -1
+		select {
+		case w.wake <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+		s.waiters[i] = nil
 	}
+	s.waiters = s.waiters[:0]
+	s.waitMu.Unlock()
 }
 
 // snapshot returns a consistent (committed end, committed count) pair.
@@ -640,33 +748,60 @@ func (s *storage) snapshot() (end, count int64) {
 	return end, count
 }
 
-// waitFor blocks until a committed record exists at offset off.
-func (s *storage) waitFor(ctx context.Context, off int64, done <-chan struct{}) error {
+// waitFor blocks until a committed record exists at offset off. The stream's
+// wake channel is reused, so waiting does not allocate.
+func (s *storage) waitFor(ctx context.Context, off int64, w *stream) error {
+	if w.wake == nil {
+		w.wake = make(chan struct{}, 1)
+	}
 	for {
-		if off < s.committedEnd.Load() {
-			return nil
-		}
 		s.waitMu.Lock()
 		if off < s.committedEnd.Load() {
 			s.waitMu.Unlock()
 			return nil
 		}
-		if s.waitCh == nil {
-			s.waitCh = make(chan struct{})
-		}
-		ch := s.waitCh
+		w.waitPos = len(s.waiters)
+		s.waiters = append(s.waiters, w)
 		s.waitMu.Unlock()
 
+		var err error
 		select {
-		case <-ch:
+		case <-w.wake:
+			// The commit that moved the end past off also removes w from the
+			// waiters, so there is nothing to clean up.
+			if off < s.committedEnd.Load() {
+				return nil
+			}
+			// left over from an earlier wait that was cancelled while being
+			// woken: wait again
 		case <-ctx.Done():
-			return ctx.Err()
+			err = ctx.Err()
 		case <-s.closedCh:
-			return ErrStorageClosed
-		case <-done:
-			return ErrStorageClosed
+			err = ErrStorageClosed
+		case <-w.doneCh:
+			err = ErrStorageClosed
+		}
+		s.stopWaiting(w)
+		if err != nil {
+			return err
 		}
 	}
+}
+
+// stopWaiting removes w from the waiters, unless a commit already did.
+func (s *storage) stopWaiting(w *stream) {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	if w.waitPos < 0 {
+		return
+	}
+	last := len(s.waiters) - 1
+	moved := s.waiters[last]
+	s.waiters[w.waitPos] = moved
+	moved.waitPos = w.waitPos
+	s.waiters[last] = nil
+	s.waiters = s.waiters[:last]
+	w.waitPos = -1
 }
 
 // rollback truncates uncommitted appends and restores in-memory state.
@@ -1172,6 +1307,9 @@ type stream struct {
 	doneCh   chan struct{}
 	doneFlag atomic.Bool
 
+	wake    chan struct{} // signalled by the commit that ends a wait
+	waitPos int           // position in storage.waiters, -1 if absent; guarded by waitMu
+
 	// Read-ahead window: buf holds the bytes of the file starting at bufOff.
 	// It never extends past the committed end, and the backing array goes
 	// back to the pool whenever the stream has to wait for new data, so idle
@@ -1180,6 +1318,7 @@ type stream struct {
 	small   []byte // smallWindowSize window kept while idle at the tail
 	buf     []byte
 	bufOff  int64
+	started bool   // the first window was read
 	lastBig bool   // the previous record did not fit the window
 	scratch []byte // NextBytes buffer for records larger than the window
 	raw     []byte // encoded record when it does not fit the window
@@ -1201,7 +1340,7 @@ func (s *stream) Next(ctx context.Context) (*Reader, int64, error) {
 
 	st := s.st
 	if s.index == -1 {
-		index, _, err := skipRecords(st.r, s.skip, st.committedEnd.Load())
+		index, err := st.seekRecord(s.skip)
 		if err != nil {
 			return nil, -1, s.readErr(err)
 		}
@@ -1210,7 +1349,7 @@ func (s *stream) Next(ctx context.Context) (*Reader, int64, error) {
 
 	if s.index >= st.committedEnd.Load() {
 		s.releaseBuf()
-		if err := st.waitFor(ctx, s.index, s.doneCh); err != nil {
+		if err := st.waitFor(ctx, s.index, s); err != nil {
 			return nil, -1, err
 		}
 	}
@@ -1268,6 +1407,12 @@ func (s *stream) window(off, n, end, fill int64) ([]byte, error) {
 	}
 	if n > readAheadSize {
 		return nil, nil
+	}
+	if !s.started {
+		// streams that only read a few records never take a pooled buffer,
+		// which would be lost when they are dropped before reaching the tail
+		s.started = true
+		fill = min(fill, smallWindowSize)
 	}
 	size := min(max(fill, n), end-off)
 	var backing []byte
@@ -1426,7 +1571,10 @@ type Reader struct {
 	finished      bool
 }
 
-var _ io.Reader = (*Reader)(nil)
+var (
+	_ io.Reader   = (*Reader)(nil)
+	_ io.WriterTo = (*Reader)(nil)
+)
 
 // rawReader exposes the untransformed record bytes as an io.Reader for a
 // read transformer, without an extra allocation.
@@ -1468,17 +1616,67 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 		return r.readRaw(p)
 	}
 
-	// If transform is enabled and we haven't transformed yet, do it now
+	t, err := r.transform()
+	if err != nil {
+		return 0, err
+	}
+	return t.Read(p)
+}
+
+// transform applies the read transformer on first use.
+func (r *Reader) transform() (io.Reader, error) {
 	if r.transformed == nil && r.transformErr == nil {
 		r.transformed, r.transformErr = r.readTransform((*rawReader)(r))
 	}
+	return r.transformed, r.transformErr
+}
 
-	// If we had an error during transformation, return it
-	if r.transformErr != nil {
-		return 0, r.transformErr
+// WriteTo writes the rest of the record to w. io.Copy uses it, so copying a
+// record needs no intermediate buffer when it is already in memory.
+func (r *Reader) WriteTo(w io.Writer) (int64, error) {
+	if r.readTransform != nil {
+		t, err := r.transform()
+		if err != nil {
+			return 0, err
+		}
+		return io.Copy(w, t)
 	}
 
-	return r.transformed.Read(p)
+	if r.mem != nil {
+		if r.remaining <= 0 {
+			return 0, nil
+		}
+		p := r.mem[r.size-r.remaining:]
+		n, err := w.Write(p)
+		r.remaining -= int64(n)
+		if err == nil && n < len(p) {
+			err = io.ErrShortWrite
+		}
+		return int64(n), err
+	}
+
+	bufp := readAheadPool.Get().(*[]byte)
+	defer readAheadPool.Put(bufp)
+	var written int64
+	for {
+		n, rerr := r.readRaw(*bufp)
+		if n > 0 {
+			wn, werr := w.Write((*bufp)[:n])
+			written += int64(wn)
+			if werr == nil && wn < n {
+				werr = io.ErrShortWrite
+			}
+			if werr != nil {
+				return written, werr
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return written, nil
+		}
+		if rerr != nil {
+			return written, rerr
+		}
+	}
 }
 
 // Offset returns the byte offset of this record in the log, usable as a
